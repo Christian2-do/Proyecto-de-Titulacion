@@ -22,7 +22,8 @@ let sesionMonitoreoEstudiante = null;
 let suscripcionMonitoreoDocente = null;
 let tokenMonitoreoDocente = 0;
 let conexionesMonitoreoDocente = new Map();
-const ICE_SERVERS_MONITOREO = [{ urls: "stun:stun.l.google.com:19302" }];
+let ICE_SERVERS_MONITOREO = [{ urls: "stun:stun.l.google.com:19302" }];
+let promesaServidoresTurnMonitoreo = null;
 const CORREO_ADMINISTRADOR = "christianandrango23.24@gmail.com";
 
 // LOGIN
@@ -84,7 +85,7 @@ async function iniciarSesion() {
         if (rol === "admin") await credencial.user.getIdToken(true);
         await registrarUsuarioFirebase(credencial.user, rol);
         sessionStorage.setItem("sesionSistema", JSON.stringify({ correo: user, rol, uid: credencial.user.uid }));
-        window.location.href = "dashboard.html?v=12";
+        window.location.href = "dashboard.html?v=19";
     } catch (error) {
         avisar(`No se pudo iniciar sesión o crear la cuenta. Verifica el correo y la contraseña. ${error.message || error.code || ""}`, "error");
     }
@@ -298,6 +299,16 @@ function obtenerRolActual() {
     const vista = new URLSearchParams(window.location.search).get("vista");
     if ((sesion.rol === "admin" || sesion.rol === "maestro") && (vista === "estudiante" || vista === "maestro")) return vista;
     return sesion.rol;
+}
+
+function sesionFirebaseValida(usuario) {
+    if (!usuario || !usuario.uid || !usuario.email) return false;
+    const rolFirebase = obtenerRolPorCorreo(usuario.email);
+    if (!rolFirebase || (rolFirebase === "admin" && !usuario.emailVerified)) return false;
+    const sesion = obtenerSesion();
+    return sesion.uid === usuario.uid
+        && String(sesion.correo || "").toLowerCase() === usuario.email.toLowerCase()
+        && sesion.rol === rolFirebase;
 }
 
 function abrirVistaPrevia(rol) {
@@ -564,6 +575,11 @@ async function cargarReportesProfesor() {
     estado.textContent = "Cargando reportes...";
     if (!firebaseAuth.currentUser) {
         estado.textContent = "Inicia sesión para consultar los reportes.";
+        return;
+    }
+    if (!sesionFirebaseValida(firebaseAuth.currentUser)) {
+        estado.textContent = "La cuenta activa no coincide con la sesión del panel. Cierra sesión e ingresa nuevamente.";
+        estado.classList.add("estado-error");
         return;
     }
     try {
@@ -902,7 +918,8 @@ async function cargarExamenes() {
             </div>
             <div class="examen-actions">
                 <button type="button" class="btn-run" aria-label="Realizar examen">Realizar</button>
-                ${maestro ? '<button type="button" class="btn-download" aria-label="Descargar archivo del examen">Descargar</button><button type="button" class="btn-delete" aria-label="Eliminar examen">Eliminar</button>' : ""}
+                ${maestro ? '<button type="button" class="btn-download" aria-label="Descargar archivo del examen">Descargar</button>' : ""}
+                ${puedeEliminarExamen(examen) ? '<button type="button" class="btn-delete" aria-label="Eliminar examen">Eliminar</button>' : ""}
             </div>
         `;
         tarjeta.querySelector("h3").textContent = examen.nombre;
@@ -930,7 +947,8 @@ async function cargarExamenes() {
                 });
                 tarjeta.querySelector(".examen-actions").prepend(activar);
             }
-            tarjeta.querySelector(".btn-delete").addEventListener("click", () => eliminarExamen(indice));
+            const botonEliminar = tarjeta.querySelector(".btn-delete");
+            if (botonEliminar) botonEliminar.addEventListener("click", () => eliminarExamen(indice));
             tarjeta.addEventListener("click", (event) => {
                 if (!event.target.closest("button")) abrirEditorExamen(indice);
             });
@@ -1118,6 +1136,14 @@ async function eliminarExamen(indiceParaEliminar) {
     const examenes = obtenerExamenes();
     const examenAEliminar = examenes[indiceParaEliminar];
     if (!examenAEliminar) return;
+    if (!sesionFirebaseValida(firebaseAuth.currentUser)) {
+        establecerEstadoExamenes("La cuenta activa no coincide con la sesión del panel. Cierra sesión e ingresa nuevamente.", true);
+        return;
+    }
+    if (!puedeEliminarExamen(examenAEliminar)) {
+        establecerEstadoExamenes("Solo puedes eliminar exámenes que te pertenecen; el administrador puede eliminar cualquiera.", true);
+        return;
+    }
     const confirmado = await confirmarAccion({
         titulo: "¿Mover a la papelera?",
         mensaje: `«${examenAEliminar.nombre}» se conservará 30 días en la papelera y podrás restaurarlo cuando quieras.`,
@@ -1178,6 +1204,11 @@ function abrirEditorExamen(indice) {
 
 function puedeEditarExamen(examen) {
     return esAdministrador() || !examen.maestroUid || examen.maestroUid === (firebaseAuth.currentUser && firebaseAuth.currentUser.uid);
+}
+
+function puedeEliminarExamen(examen) {
+    const usuario = typeof firebaseAuth === "undefined" ? null : firebaseAuth.currentUser;
+    return esAdministrador() || Boolean(usuario && esMaestro() && examen.maestroUid === usuario.uid);
 }
 
 function fechaParaCampo(fecha) {
@@ -1683,24 +1714,121 @@ function registrarEventoSupervision(tipo, detalle) {
 }
 
 function esperarRecoleccionCandidatos(pc) {
-    if (pc.iceGatheringState === "complete") return Promise.resolve();
-    return new Promise((resolver, rechazar) => {
-        const finalizar = () => {
-            clearTimeout(limite);
+    const obtenerTipos = () => {
+        const sdp = pc.localDescription && pc.localDescription.sdp || "";
+        const tipos = new Set();
+        sdp.split(/\r?\n/).forEach((linea) => {
+            if (!linea.startsWith("a=candidate:")) return;
+            const partes = linea.split(/\s+/);
+            const indiceTipo = partes.indexOf("typ");
+            if (indiceTipo >= 0 && partes[indiceTipo + 1]) tipos.add(partes[indiceTipo + 1]);
+        });
+        return Array.from(tipos);
+    };
+    if (pc.iceGatheringState === "complete") return Promise.resolve({ completa: true, tipos: obtenerTipos() });
+    return new Promise((resolver) => {
+        let temporizadorLimite;
+        let temporizadorGracia;
+        let esperaGraciaMs = Infinity;
+        let finalizada = false;
+        const esperarGracia = (milisegundos) => {
+            if (milisegundos >= esperaGraciaMs) return;
+            clearTimeout(temporizadorGracia);
+            esperaGraciaMs = milisegundos;
+            temporizadorGracia = setTimeout(() => finalizar(false), milisegundos);
+        };
+        const finalizar = (completa) => {
+            if (finalizada) return;
+            finalizada = true;
+            clearTimeout(temporizadorLimite);
+            clearTimeout(temporizadorGracia);
             pc.removeEventListener("icegatheringstatechange", alCambiarEstado);
+            pc.removeEventListener("icecandidate", alCambiarCandidato);
+            resolver({ completa, tipos: obtenerTipos() });
         };
         const alCambiarEstado = () => {
-            if (pc.iceGatheringState !== "complete") return;
-            finalizar();
-            resolver();
+            if (pc.iceGatheringState === "complete") finalizar(true);
+            else revisarCandidatos();
         };
-        const limite = setTimeout(() => {
-            finalizar();
-            rechazar(new Error("No se pudieron preparar las conexiones de video."));
-        }, 15000);
+        const alCambiarCandidato = (evento) => {
+            if (evento.candidate && evento.candidate.type === "relay") {
+                esperarGracia(1500);
+            } else if (evento.candidate && evento.candidate.type === "srflx") {
+                esperarGracia(4000);
+            }
+            revisarCandidatos();
+        };
+        const revisarCandidatos = () => {
+            const tipos = obtenerTipos();
+            if (tipos.includes("relay")) esperarGracia(1500);
+            else if (tipos.includes("srflx")) esperarGracia(4000);
+        };
+        temporizadorLimite = setTimeout(() => finalizar(false), 15000);
         pc.addEventListener("icegatheringstatechange", alCambiarEstado);
+        pc.addEventListener("icecandidate", alCambiarCandidato);
         alCambiarEstado();
     });
+}
+
+function esperarOperacionWebRTC(operacion, mensaje, limiteMilisegundos = 10000) {
+    let temporizador;
+    const limite = new Promise((_, rechazar) => {
+        temporizador = setTimeout(() => rechazar(new Error(mensaje)), limiteMilisegundos);
+    });
+    return Promise.race([operacion, limite]).finally(() => clearTimeout(temporizador));
+}
+
+async function cargarServidoresTurnMonitoreo() {
+    if (typeof meteredTurnConfig === "undefined") return false;
+    const nombreCuenta = typeof meteredTurnConfig.appName === "string" ? meteredTurnConfig.appName.trim() : "";
+    const apiKeyConfigurada = typeof meteredTurnConfig.apiKey === "string" ? meteredTurnConfig.apiKey.trim() : "";
+    if (!nombreCuenta || !apiKeyConfigurada) return false;
+    if (!promesaServidoresTurnMonitoreo) {
+        promesaServidoresTurnMonitoreo = (async () => {
+            const cuenta = encodeURIComponent(nombreCuenta);
+            const apiKey = encodeURIComponent(apiKeyConfigurada);
+            const respuesta = await fetch(`https://${cuenta}.metered.live/api/v1/turn/credentials?apiKey=${apiKey}`, { cache: "no-store" });
+            if (!respuesta.ok) throw new Error("La API TURN rechazó la solicitud.");
+            const servidores = await respuesta.json();
+            const relays = [];
+            if (Array.isArray(servidores)) {
+                servidores.forEach((servidor) => {
+                    const urls = Array.isArray(servidor.urls) ? servidor.urls : [servidor.urls];
+                    urls.forEach((url) => {
+                        if (typeof url === "string" && /^turns?:/i.test(url)) {
+                            relays.push({ url, username: servidor.username, credential: servidor.credential });
+                        }
+                    });
+                });
+            }
+            const relayUdp = relays.find((servidor) => /^turn:/i.test(servidor.url)
+                && /:80(?:\?|$)/i.test(servidor.url) && !/transport=tcp/i.test(servidor.url));
+            const relayTls = relays.find((servidor) => /^turns:/i.test(servidor.url)
+                && /:443(?:\?|$)/i.test(servidor.url));
+            const relayFallback = relays.find((servidor) => /^turns?:/i.test(servidor.url));
+            const relaysSeleccionados = [relayUdp, relayTls].filter(Boolean);
+            if (!relaysSeleccionados.length && relayFallback) relaysSeleccionados.push(relayFallback);
+            if (!relaysSeleccionados.length || relaysSeleccionados.some((servidor) =>
+                typeof servidor.username !== "string" || !servidor.username
+                || typeof servidor.credential !== "string" || !servidor.credential)) {
+                throw new Error("La API no devolvió servidores TURN válidos.");
+            }
+            return [{ urls: "stun:stun.l.google.com:19302" }].concat(relaysSeleccionados.map((servidor) => ({
+                urls: servidor.url,
+                username: servidor.username,
+                credential: servidor.credential
+            })));
+        })();
+    }
+
+    try {
+        ICE_SERVERS_MONITOREO = await promesaServidoresTurnMonitoreo;
+        return true;
+    } catch (error) {
+        promesaServidoresTurnMonitoreo = null;
+        console.warn("No se pudieron cargar servidores TURN; se intentará una conexión directa.");
+        return false;
+    }
 }
 
 function actualizarEstadoCamaraEstudiante(mensaje) {
@@ -1715,6 +1843,7 @@ async function responderOfertaDocente(estadoSesion, oferta) {
         || estadoSesion.ofertasProcesadas.get(visorId) === ofertaId
         || estadoSesion.ofertasProcesando.get(visorId) === ofertaId) return;
     estadoSesion.ofertasProcesando.set(visorId, ofertaId);
+    actualizarEstadoCamaraEstudiante("Solicitud de supervisión recibida; preparando la conexión de video...");
     const conexionAnterior = estadoSesion.conexiones.get(visorId);
     if (conexionAnterior) conexionAnterior.close();
 
@@ -1742,7 +1871,10 @@ async function responderOfertaDocente(estadoSesion, oferta) {
         await conexion.setRemoteDescription({ type: "offer", sdp: oferta.sdp });
         const respuesta = await conexion.createAnswer();
         await conexion.setLocalDescription(respuesta);
-        await esperarRecoleccionCandidatos(conexion);
+        actualizarEstadoCamaraEstudiante("Buscando rutas de red para responder...");
+        const recoleccion = await esperarRecoleccionCandidatos(conexion);
+        if (!recoleccion.tipos.length) throw new Error("No se obtuvo ninguna ruta de video; revisa la red o el servidor TURN.");
+        if (!recoleccion.completa) console.warn("Se enviará la respuesta con las rutas ICE reunidas hasta ahora.");
         if (sesionMonitoreoEstudiante !== estadoSesion || estadoSesion.ofertasProcesadas.get(visorId) !== ofertaId) return;
         await estadoSesion.referencia.collection("respuestas").doc(visorId).set({
             ofertaId,
@@ -1862,7 +1994,7 @@ function cerrarConexionMonitoreo(idSesion, conexionDocente) {
     conexionDocente.pc.close();
     conexionDocente.tarjeta.remove();
     conexionesMonitoreoDocente.delete(idSesion);
-    Promise.all([
+    return Promise.all([
         eliminarSenalSiExiste(conexionDocente.referencia.collection("ofertas").doc(conexionDocente.visorId)),
         eliminarSenalSiExiste(conexionDocente.referencia.collection("respuestas").doc(conexionDocente.visorId))
     ]).catch((error) => console.error("No se pudo limpiar la señalización de la cámara.", error));
@@ -1876,6 +2008,7 @@ async function conectarCamaraEstudiante(idSesion, sesion, contenedor, token, vis
     const conexionDocente = { pc, referencia, tarjeta: tarjeta.tarjeta, visorId, desuscribirRespuesta: null, respuestaProcesada: false };
     conexionesMonitoreoDocente.set(idSesion, conexionDocente);
     contenedor.appendChild(tarjeta.tarjeta);
+    tarjeta.estado.textContent = "Creando oferta de video...";
     pc.ontrack = (evento) => {
         if (!evento.streams[0]) return;
         tarjeta.video.srcObject = evento.streams[0];
@@ -1913,12 +2046,23 @@ async function conectarCamaraEstudiante(idSesion, sesion, contenedor, token, vis
 
     try {
         if (token !== tokenMonitoreoDocente || conexionesMonitoreoDocente.get(idSesion) !== conexionDocente) return;
-        const oferta = await pc.createOffer();
-        await pc.setLocalDescription(oferta);
-        await esperarRecoleccionCandidatos(pc);
+        const oferta = await esperarOperacionWebRTC(
+            pc.createOffer(),
+            "El navegador tardó demasiado al crear la oferta de video."
+        );
+        tarjeta.estado.textContent = "Configurando la oferta de video...";
+        await esperarOperacionWebRTC(
+            pc.setLocalDescription(oferta),
+            "El navegador tardó demasiado al configurar la conexión de video."
+        );
+        tarjeta.estado.textContent = "Buscando rutas de red para el video...";
+        const recoleccion = await esperarRecoleccionCandidatos(pc);
+        if (!recoleccion.tipos.length) throw new Error("No se obtuvo ninguna ruta de video; revisa la red o el servidor TURN.");
+        if (!recoleccion.completa) console.warn("Se enviará la oferta con las rutas ICE reunidas hasta ahora.");
         if (token !== tokenMonitoreoDocente || conexionesMonitoreoDocente.get(idSesion) !== conexionDocente) return;
         const ofertaId = firebaseDb.collection("supervisionesEnVivo").doc().id;
         conexionDocente.ofertaId = ofertaId;
+        tarjeta.estado.textContent = "Enviando solicitud de cámara al estudiante...";
         await referencia.collection("ofertas").doc(visorId).set({
             ofertaId,
             visorId,
@@ -1927,11 +2071,12 @@ async function conectarCamaraEstudiante(idSesion, sesion, contenedor, token, vis
         });
         tarjeta.estado.textContent = "Solicitud enviada; esperando respuesta del estudiante...";
     } catch (error) {
+        pc.close();
         tarjeta.estado.textContent = `No se pudo abrir la cámara. ${error.message || error.code || ""}`;
     }
 }
 
-function cargarMonitoreoEnVivo() {
+async function cargarMonitoreoEnVivo() {
     const estado = document.getElementById("estado-monitoreo");
     const contenedor = document.getElementById("lista-monitoreo");
     if (!estado || !contenedor) return;
@@ -1959,11 +2104,17 @@ function cargarMonitoreoEnVivo() {
         estado.textContent = "Este navegador no admite conexiones de video en vivo.";
         return;
     }
-    if (suscripcionMonitoreoDocente) detenerMonitoreoEnVivo();
+    if (suscripcionMonitoreoDocente || conexionesMonitoreoDocente.size) await detenerMonitoreoEnVivo();
     const token = ++tokenMonitoreoDocente;
     estado.hidden = false;
     estado.classList.remove("estado-error");
-    estado.textContent = "Buscando estudiantes con una prueba activa...";
+    estado.textContent = "Preparando conexión segura con el servidor TURN...";
+    const turnoDisponible = await cargarServidoresTurnMonitoreo();
+    if (token !== tokenMonitoreoDocente) return;
+    const avisoTurn = turnoDisponible
+        ? ""
+        : " El relay TURN no está configurado o no respondió; algunas redes podrían bloquear la conexión directa.";
+    estado.textContent = `Buscando estudiantes con una prueba activa...${avisoTurn}`;
     const consultaSesiones = firebaseDb.collection("supervisionesEnVivo");
     const consultaAutorizada = administradorVerificado
         ? consultaSesiones
@@ -1990,8 +2141,8 @@ function cargarMonitoreoEnVivo() {
         estado.hidden = false;
         estado.classList.remove("estado-error");
         estado.textContent = recientes.size
-            ? `${recientes.size} estudiante(s) con prueba activa. El video solo se recibe en esta cuenta autorizada.`
-            : "No hay estudiantes con una prueba activa en este momento.";
+            ? `${recientes.size} estudiante(s) con prueba activa. El video solo se recibe en esta cuenta autorizada.${avisoTurn}`
+            : `No hay estudiantes con una prueba activa en este momento.${avisoTurn}`;
     }, (error) => {
         detenerMonitoreoEnVivo();
         estado.hidden = false;
@@ -2000,13 +2151,12 @@ function cargarMonitoreoEnVivo() {
     });
 }
 
-function detenerMonitoreoEnVivo() {
+async function detenerMonitoreoEnVivo() {
     tokenMonitoreoDocente += 1;
     if (suscripcionMonitoreoDocente) suscripcionMonitoreoDocente();
     suscripcionMonitoreoDocente = null;
-    Array.from(conexionesMonitoreoDocente.entries()).forEach(([idSesion, conexion]) => {
-        cerrarConexionMonitoreo(idSesion, conexion);
-    });
+    await Promise.all(Array.from(conexionesMonitoreoDocente.entries())
+        .map(([idSesion, conexion]) => cerrarConexionMonitoreo(idSesion, conexion)));
 }
 
 async function iniciarPruebaSistema() {
@@ -2021,6 +2171,10 @@ async function iniciarPruebaSistema() {
         if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             throw new Error("La cámara requiere abrir el sitio mediante HTTPS o localhost.");
         }
+        const turnoDisponible = await cargarServidoresTurnMonitoreo();
+        const avisoTurn = turnoDisponible
+            ? ""
+            : " No se pudo obtener el relay TURN gratuito; algunas redes podrían bloquear la conexión directa.";
         streamCamaraSistema = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         if (!streamCamaraSistema.getVideoTracks().some((track) => track.readyState === "live")) {
             throw new Error("El navegador no entregó una transmisión de video activa.");
@@ -2035,9 +2189,9 @@ async function iniciarPruebaSistema() {
             console.warn("El navegador bloqueó la vista previa local de la cámara.", error);
             avisoVistaPrevia = " La vista previa fue bloqueada, pero la cámara sigue activa.";
         }
-        estado.textContent = `Cámara activa. El maestro responsable y el administrador verificado podrán verla en vivo mientras dure la prueba.${avisoVistaPrevia}`;
+        estado.textContent = `Cámara activa. El maestro responsable y el administrador verificado podrán verla en vivo mientras dure la prueba.${avisoVistaPrevia}${avisoTurn}`;
         establecerChipCamara("activa", "Activa");
-        document.getElementById("estado-supervision").textContent = "Transmisión en vivo al maestro responsable y al administrador verificado; no se almacena video.";
+        document.getElementById("estado-supervision").textContent = `Transmisión en vivo al maestro responsable y al administrador verificado; no se almacena video.${avisoTurn}`;
         inicioPruebaMilisegundos = Date.now();
         registrarEventoSupervision("camara_activada", "El estudiante autorizó la cámara para transmisión en vivo al maestro responsable y al administrador verificado; no se graba.");
         iniciarMonitoreoCamara();
@@ -2348,33 +2502,41 @@ if (window.location.pathname.includes("dashboard.html") || window.location.pathn
     }
     if (rolActual === "admin") {
         document.getElementById("usuarios-panel").hidden = false;
-        cargarUsuarios();
-        cargarEstadisticas();
     }
     if (esMaestro()) {
         const reportes = document.getElementById("reportes-panel");
         if (reportes) reportes.hidden = false;
-        cargarReportesProfesor();
     }
-    cargarExamenes();
     document.addEventListener("click", (event) => {
         if (!event.target.closest(".cuenta-menu")) cerrarMenuCuenta();
     });
     if (typeof firebaseAuth !== "undefined") {
         firebaseAuth.onAuthStateChanged(async (usuario) => {
-            if (usuario) {
-                try {
-                    await actualizarPresencia(true);
-                    await cargarPerfil();
-                } catch (error) {
-                    establecerEstadoExamenes(`No se pudo actualizar tu sesión. ${error.message || error.code || ""}`, true);
+            if (!sesionFirebaseValida(usuario)) {
+                sessionStorage.removeItem("sesionSistema");
+                if (usuario) {
+                    try {
+                        await firebaseAuth.signOut();
+                    } catch (error) {
+                        console.error("No se pudo cerrar una sesión Firebase que no coincide con el panel.", error);
+                    }
                 }
+                window.location.replace("index.html");
+                return;
             }
-            cargarExamenes();
+            try {
+                await actualizarPresencia(true);
+                await cargarPerfil();
+            } catch (error) {
+                establecerEstadoExamenes(`No se pudo actualizar tu sesión. ${error.message || error.code || ""}`, true);
+            }
+            await cargarExamenes();
             if (esMaestro()) cargarReportesProfesor();
             cargarUsuarios();
             cargarEstadisticas();
         });
+    } else {
+        cargarExamenes();
     }
 }
 

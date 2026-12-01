@@ -390,6 +390,10 @@
     window.cargarAsistencia = async function () {
         const lista = $("lista-asistencia");
         if (!lista || typeof firebaseDb === "undefined") return;
+        if (typeof firebaseAuth === "undefined" || !firebaseAuth.currentUser) {
+            lista.innerHTML = '<p class="sin-preguntas">Esperando a que se restaure tu sesión. Si el mensaje no desaparece, vuelve a iniciar sesión.</p>';
+            return;
+        }
         const dia = $("asistencia-fecha").value || hoyClave();
         const claseId = $("asistencia-clase").value;
         try {
@@ -569,9 +573,11 @@
     }
 
     async function iniciarModulos(usuario) {
+        if (!sesionFirebaseValida(usuario)) return;
         if (modulosIniciados) return;
         modulosIniciados = true;
         await cargarClases();
+        if (location.hash === "#asistencia") await cargarAsistencia();
         registrarAsistencia(usuario);
         if (rol() === "admin") iniciarResumenAdmin(usuario);
         if (location.hash === "#monitoreo" && typeof cargarMonitoreoEnVivo === "function") cargarMonitoreoEnVivo();
@@ -579,6 +585,6 @@
 
     iniciarInterfaz();
     if (typeof firebaseAuth !== "undefined") {
-        firebaseAuth.onAuthStateChanged((usuario) => { if (usuario) iniciarModulos(usuario); });
+        firebaseAuth.onAuthStateChanged((usuario) => { if (usuario && sesionFirebaseValida(usuario)) iniciarModulos(usuario); });
     }
 })();

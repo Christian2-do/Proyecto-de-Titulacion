@@ -190,7 +190,7 @@ service cloud.firestore {
       allow delete: if supervisionDelEstudiante(sesionId);
 
       match /ofertas/{ofertaId} {
-        allow get: if supervisionDelEstudiante(sesionId);
+        allow get: if supervisionDelEstudiante(sesionId) || supervisionDelDocente(sesionId);
         allow create, update: if ((ofertaId == "maestro" && supervisionDelDocente(sesionId))
           || (ofertaId == "admin" && administrador()
             && exists(/databases/$(database)/documents/supervisionesEnVivo/$(sesionId))))

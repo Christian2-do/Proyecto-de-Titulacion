@@ -7,6 +7,11 @@ const firebaseConfig = {
     measurementId: "G-SW6DGLJ2ZL"
 };
 
+const meteredTurnConfig = {
+    appName: "proyecto-titulacion-camara",
+    apiKey: "da1ae42f3c77a08387388f1871618182314b"
+};
+
 firebase.initializeApp(firebaseConfig);
 const firebaseAuth = firebase.auth();
 const firebaseDb = firebase.firestore();
